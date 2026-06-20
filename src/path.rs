@@ -851,7 +851,14 @@ config:
 
         yaml.set_path("server.port", 8080);
 
-        assert_eq!(yaml.to_string(), "server:\n  host: localhost\nport: 8080\n");
+        // `port` is correctly nested under `server`, matching the existing
+        // `host` entry's indentation. (Previously this landed at column 0 due to
+        // the single-entry nested-mapping indentation bug in
+        // detect_indentation_level.)
+        assert_eq!(
+            yaml.to_string(),
+            "server:\n  host: localhost\n  port: 8080\n"
+        );
     }
 
     #[test]
@@ -984,9 +991,13 @@ config:
             Some("localhost".to_string())
         );
 
-        // Set on mapping
+        // Set on mapping -- `port` nests under `server` (see
+        // test_set_path_nested_new for the indentation-bug background).
         mapping.set_path("server.port", 8080);
-        assert_eq!(yaml.to_string(), "server:\n  host: localhost\nport: 8080\n");
+        assert_eq!(
+            yaml.to_string(),
+            "server:\n  host: localhost\n  port: 8080\n"
+        );
 
         // Remove from mapping
         let result = mapping.remove_path("server.port");

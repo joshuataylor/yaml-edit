@@ -1163,7 +1163,11 @@ impl Mapping {
     ///
     /// Returns `0` for root-level mappings where entries have no leading indentation.
     pub fn detect_indentation_level(&self) -> usize {
-        // Look for an INDENT token that precedes a KEY
+        // Look for an INDENT token among this mapping's direct children. For a
+        // block mapping with two or more entries, the indentation of the second
+        // and later entries is stored as an INDENT token sitting directly inside
+        // the MAPPING (between the previous entry's trailing NEWLINE and the next
+        // MAPPING_ENTRY), so this finds it.
         for child in self.0.children_with_tokens() {
             if let Some(token) = child.as_token() {
                 if token.kind() == SyntaxKind::INDENT {
@@ -1171,6 +1175,37 @@ impl Mapping {
                 }
             }
         }
+
+        // Fallback for a nested mapping with a SINGLE entry: its indentation is
+        // not stored inside the MAPPING at all -- it lives as an INDENT token in
+        // the parent VALUE node, *before* the MAPPING node:
+        //
+        //   VALUE
+        //     NEWLINE "\n"
+        //     INDENT  "  "   <- indent of the first (only) entry
+        //     MAPPING
+        //       MAPPING_ENTRY ...
+        //
+        // Without this, inserting a second key into such a mapping would emit it
+        // at column 0 instead of matching the existing entry's indentation.
+        if let Some(parent) = self.0.parent() {
+            if parent.kind() == SyntaxKind::VALUE {
+                for child in parent.children_with_tokens() {
+                    match child {
+                        rowan::NodeOrToken::Token(token) if token.kind() == SyntaxKind::INDENT => {
+                            return token.text().len();
+                        }
+                        // Stop once we reach the MAPPING node itself; any INDENT
+                        // after it belongs to deeper structure, not this mapping.
+                        rowan::NodeOrToken::Node(node) if node.kind() == SyntaxKind::MAPPING => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         0 // No indentation found, must be root level
     }
 
@@ -2214,6 +2249,66 @@ mod tests {
     use crate::scalar::ScalarValue;
     use crate::yaml::YamlFile;
     use std::str::FromStr;
+
+    #[test]
+    fn set_into_single_entry_nested_mapping_indents() {
+        // Regression: inserting a new key into a nested mapping that has only
+        // one existing entry used to emit the key at column 0, because the
+        // mapping's indentation is stored in the parent VALUE node rather than
+        // inside the MAPPING itself. detect_indentation_level now falls back to
+        // the parent VALUE's INDENT token.
+        let src = "config:\n  existing: 1\n";
+        let file = YamlFile::from_str(src).unwrap();
+        let doc = file.document().unwrap();
+        let root = doc.as_mapping().unwrap();
+        let config = root.get_mapping("config").unwrap();
+        config.set("added", 2);
+        assert_eq!(file.to_string(), "config:\n  existing: 1\n  added: 2\n");
+    }
+
+    #[test]
+    fn set_into_multi_entry_nested_mapping_indents() {
+        // The 2+ entry case already worked (INDENT lives inside the MAPPING for
+        // later entries); guard against regressing it.
+        let src = "config:\n  a: 1\n  b: 2\n";
+        let file = YamlFile::from_str(src).unwrap();
+        let doc = file.document().unwrap();
+        let root = doc.as_mapping().unwrap();
+        let config = root.get_mapping("config").unwrap();
+        config.set("c", 3);
+        assert_eq!(file.to_string(), "config:\n  a: 1\n  b: 2\n  c: 3\n");
+    }
+
+    #[test]
+    fn set_into_deeper_single_entry_nested_mapping_indents() {
+        // Two levels of nesting, single entry at each level.
+        let src = "config:\n  meta:\n    owner: data\n";
+        let file = YamlFile::from_str(src).unwrap();
+        let doc = file.document().unwrap();
+        let root = doc.as_mapping().unwrap();
+        let meta = root
+            .get_mapping("config")
+            .unwrap()
+            .get_mapping("meta")
+            .unwrap();
+        meta.set("team", "analytics");
+        assert_eq!(
+            file.to_string(),
+            "config:\n  meta:\n    owner: data\n    team: analytics\n"
+        );
+    }
+
+    #[test]
+    fn set_into_four_space_indented_nested_mapping() {
+        // Indentation width is read from the file, not assumed to be 2.
+        let src = "config:\n    existing: 1\n";
+        let file = YamlFile::from_str(src).unwrap();
+        let doc = file.document().unwrap();
+        let root = doc.as_mapping().unwrap();
+        let config = root.get_mapping("config").unwrap();
+        config.set("added", 2);
+        assert_eq!(file.to_string(), "config:\n    existing: 1\n    added: 2\n");
+    }
 
     #[test]
     fn test_mapping_set_new_key() {
