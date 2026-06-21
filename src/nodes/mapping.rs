@@ -1790,6 +1790,33 @@ impl Mapping {
                             // Remove the entry (detaches its SyntaxNode from the tree)
                             self.0.splice_children(i..(i + 1), vec![]);
 
+                            // When the removed entry was NOT the last one, the
+                            // following entry was separated from it by a leading
+                            // INDENT/WHITESPACE token living directly in the
+                            // MAPPING. With the entry gone that token now sits in
+                            // front of the next entry and stacks on top of the
+                            // first entry's indent (which is held one level up, in
+                            // the parent VALUE), over-indenting it. Remove that
+                            // now-leading separator token. Done as a second splice
+                            // by re-inspecting position `i` rather than a combined
+                            // range, which rowan does not handle as expected here.
+                            if !is_last {
+                                let next_is_sep = self
+                                    .0
+                                    .children_with_tokens()
+                                    .nth(i)
+                                    .and_then(rowan::NodeOrToken::into_token)
+                                    .is_some_and(|t| {
+                                        matches!(
+                                            t.kind(),
+                                            SyntaxKind::INDENT | SyntaxKind::WHITESPACE
+                                        )
+                                    });
+                                if next_is_sep {
+                                    self.0.splice_children(i..(i + 1), vec![]);
+                                }
+                            }
+
                             if is_last && i > 0 {
                                 // Removed the last entry - remove trailing newline from new last entry
                                 // Find the previous MAPPING_ENTRY
@@ -2249,6 +2276,40 @@ mod tests {
     use crate::scalar::ScalarValue;
     use crate::yaml::YamlFile;
     use std::str::FromStr;
+
+    #[test]
+    fn remove_first_entry_of_nested_mapping_keeps_indent() {
+        // Regression: removing the first entry of a nested mapping used to leave
+        // a leftover separator INDENT in front of the next entry, stacking on the
+        // parent VALUE's indent and over-indenting it (b jumped to 4 spaces).
+        let src = "config:\n  a: 1\n  b: 2\n";
+        let file = YamlFile::from_str(src).unwrap();
+        let doc = file.document().unwrap();
+        let config = doc.as_mapping().unwrap().get_mapping("config").unwrap();
+        config.remove("a");
+        assert_eq!(file.to_string(), "config:\n  b: 2\n");
+    }
+
+    #[test]
+    fn remove_middle_entry_of_nested_mapping_keeps_indent() {
+        let src = "config:\n  a: 1\n  b: 2\n  c: 3\n";
+        let file = YamlFile::from_str(src).unwrap();
+        let doc = file.document().unwrap();
+        let config = doc.as_mapping().unwrap().get_mapping("config").unwrap();
+        config.remove("b");
+        assert_eq!(file.to_string(), "config:\n  a: 1\n  c: 3\n");
+    }
+
+    #[test]
+    fn remove_first_entry_at_root_unaffected() {
+        // Root-level entries already worked; guard against regressing them.
+        let src = "a: 1\nb: 2\n";
+        let file = YamlFile::from_str(src).unwrap();
+        let doc = file.document().unwrap();
+        let root = doc.as_mapping().unwrap();
+        root.remove("a");
+        assert_eq!(file.to_string(), "b: 2\n");
+    }
 
     #[test]
     fn set_into_single_entry_nested_mapping_indents() {
